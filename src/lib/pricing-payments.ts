@@ -563,11 +563,21 @@ export async function fetchPackageById(
   );
 }
 
+export function formatUsd(amount: number): string {
+  const rounded = Number(amount.toFixed(2));
+  const hasCents = Math.abs(rounded % 1) > 0.0001;
+  return rounded.toLocaleString('en-US', {
+    minimumFractionDigits: hasCents ? 2 : 0,
+    maximumFractionDigits: 2,
+  });
+}
+
 export function calculateServerSideOrderPrice(
-  pkg: DynamicPackage,
+  pkg: DynamicPackage | null,
   billingType: BillingInterval,
   couponCode?: string,
   quoteAmount?: number,
+  customAmount?: number,
 ): {
   ok: boolean;
   baseAmount: number;
@@ -576,16 +586,25 @@ export function calculateServerSideOrderPrice(
   error?: string;
 } {
   let baseAmount =
-    quoteAmount !== undefined
-      ? quoteAmount
-      : billingType === 'YEARLY'
-        ? pkg.yearlyPrice
-        : billingType === 'ONE_TIME'
-          ? pkg.oneTimePrice ?? pkg.monthlyPrice
-          : pkg.monthlyPrice;
+    customAmount !== undefined
+      ? Number(Number(customAmount).toFixed(2))
+      : quoteAmount !== undefined
+        ? Number(Number(quoteAmount).toFixed(2))
+        : pkg
+          ? billingType === 'YEARLY'
+            ? pkg.yearlyPrice
+            : billingType === 'ONE_TIME'
+              ? pkg.oneTimePrice ?? pkg.monthlyPrice
+              : pkg.monthlyPrice
+          : 0;
 
-  if (pkg.setupFee > 0 && quoteAmount === undefined) {
-    baseAmount += pkg.setupFee;
+  if (
+    pkg &&
+    pkg.setupFee > 0 &&
+    quoteAmount === undefined &&
+    customAmount === undefined
+  ) {
+    baseAmount = Number((baseAmount + pkg.setupFee).toFixed(2));
   }
 
   let discountAmount = 0;
@@ -607,26 +626,32 @@ export function calculateServerSideOrderPrice(
     }
     discountAmount =
       cpn.discountType === 'PERCENTAGE'
-        ? Math.round((baseAmount * cpn.discountValue) / 100)
-        : cpn.discountValue;
+        ? Number(((baseAmount * cpn.discountValue) / 100).toFixed(2))
+        : Number(cpn.discountValue.toFixed(2));
   }
 
-  const finalAmount = Math.max(0, baseAmount - discountAmount);
-  if (finalAmount < MIN_PAYMENT_USD || finalAmount > MAX_PAYMENT_USD) {
+  const finalAmount = Number(Math.max(0, baseAmount - discountAmount).toFixed(2));
+  if (
+    Number.isNaN(finalAmount) ||
+    finalAmount < MIN_PAYMENT_USD ||
+    finalAmount > MAX_PAYMENT_USD
+  ) {
     return {
       ok: false,
       baseAmount,
       discountAmount,
       finalAmount,
-      error: `Payable amount ($${finalAmount}) must be between $${MIN_PAYMENT_USD} and $${MAX_PAYMENT_USD.toLocaleString()} USD.`,
+      error: `Payable amount ($${Number.isNaN(finalAmount) ? '0' : formatUsd(finalAmount)}) must be between $${MIN_PAYMENT_USD} and $${MAX_PAYMENT_USD.toLocaleString()} USD.`,
     };
   }
   return { ok: true, baseAmount, discountAmount, finalAmount };
 }
 
 export async function createOrderAndCheckout(params: {
-  packageId: string;
+  packageId?: string;
   packageCode?: string;
+  customAmount?: number;
+  customLabel?: string;
   billingType: BillingInterval;
   couponCode?: string;
   quoteId?: string;
@@ -655,9 +680,14 @@ export async function createOrderAndCheckout(params: {
         id: rawOrder.id ?? rawOrder._id,
         userId: rawOrder.userId ?? user?.id ?? '',
         userEmail: rawOrder.userEmail ?? params.email,
-        packageId: rawOrder.packageId ?? params.packageId,
+        packageId: rawOrder.packageId ?? params.packageId ?? 'custom',
         packageName:
-          rawOrder.packageName ?? rawOrder.packageCode ?? params.packageId,
+          rawOrder.customLabel ||
+          rawOrder.packageName ||
+          rawOrder.packageCode ||
+          params.customLabel ||
+          params.packageId ||
+          'Custom Amount',
         billingType: rawOrder.billingType ?? params.billingType,
         amount: rawOrder.amount ?? rawOrder.subtotal ?? 0,
         discountAmount: rawOrder.discountAmount ?? 0,
@@ -727,12 +757,15 @@ export async function createOrderAndCheckout(params: {
     // fallback
   }
 
-  const pkg = getLocalPackages().find(
-    (p) =>
-      p.id === params.packageId ||
-      (params.packageCode && p.code === params.packageCode),
-  );
-  if (!pkg) return { ok: false, message: 'Package not found.' };
+  const isCustom = params.customAmount !== undefined;
+  const pkg = !isCustom
+    ? getLocalPackages().find(
+        (p) =>
+          p.id === params.packageId ||
+          (params.packageCode && p.code === params.packageCode),
+      ) ?? null
+    : null;
+  if (!isCustom && !pkg) return { ok: false, message: 'Package not found.' };
 
   const quote = params.quoteId
     ? getLocalQuotes().find((q) => q.id === params.quoteId)
@@ -743,6 +776,7 @@ export async function createOrderAndCheckout(params: {
     params.billingType,
     params.couponCode,
     quote?.negotiatedAmount,
+    params.customAmount,
   );
   if (!calc.ok) {
     return { ok: false, message: calc.error || 'Invalid order amount.' };
@@ -753,8 +787,12 @@ export async function createOrderAndCheckout(params: {
     id: `ord-${Date.now()}`,
     userId: user?.id || 'guest',
     userEmail: params.email || user?.email || 'customer@gridironpulse.io',
-    packageId: pkg.id,
-    packageName: quote ? `Enterprise Quote (${quote.companyName})` : pkg.name,
+    packageId: pkg?.id ?? 'custom',
+    packageName: quote
+      ? `Enterprise Quote (${quote.companyName})`
+      : isCustom
+        ? params.customLabel?.trim() || 'Custom Parameterized Plan'
+        : pkg!.name,
     billingType: params.billingType,
     amount: calc.baseAmount,
     discountAmount: calc.discountAmount,
@@ -806,8 +844,8 @@ export async function createOrderAndCheckout(params: {
       id: `sub-${Date.now()}`,
       userId: order.userId,
       userEmail: order.userEmail,
-      packageId: pkg.id,
-      packageCode: pkg.code,
+      packageId: pkg?.id ?? 'custom',
+      packageCode: pkg?.code ?? 'CUSTOM',
       packageName: order.packageName,
       billingType: params.billingType,
       status: 'ACTIVE',

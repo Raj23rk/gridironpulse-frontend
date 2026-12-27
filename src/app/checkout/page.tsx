@@ -21,8 +21,11 @@ import {
   DynamicPackage,
   fetchPackageById,
   fetchVerifiedPaymentStatus,
+  formatUsd,
   getLocalQuotes,
   getSupportedPaymentMethods,
+  MAX_PAYMENT_USD,
+  MIN_PAYMENT_USD,
   OrderRecord,
   PaymentRecord,
 } from '@/lib/pricing-payments';
@@ -103,14 +106,25 @@ function validateCardFields(
 
 function CheckoutContent() {
   const searchParams = useSearchParams();
-  const packageId = searchParams.get('packageId') || 'pkg-varsity';
+  const rawAmountParam =
+    searchParams.get('amount') ??
+    searchParams.get('price') ??
+    searchParams.get('customAmount');
+  const hasCustomAmountParam = rawAmountParam !== null && rawAmountParam.trim() !== '';
+  const packageId = searchParams.get('packageId') || (hasCustomAmountParam ? '' : 'pkg-varsity');
   const billingParam =
-    (searchParams.get('billing') as BillingInterval) || 'MONTHLY';
+    (searchParams.get('billing') as BillingInterval) ||
+    (hasCustomAmountParam ? 'ONE_TIME' : 'MONTHLY');
   const quoteId = searchParams.get('quoteId') || undefined;
+  const labelParam = searchParams.get('label') || '';
 
   const [pkg, setPkg] = useState<DynamicPackage | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!hasCustomAmountParam);
   const [billing, setBilling] = useState<BillingInterval>(billingParam);
+  const [customAmountInput, setCustomAmountInput] = useState<string>(
+    rawAmountParam ?? '',
+  );
+  const [customLabel, setCustomLabel] = useState<string>(labelParam);
   const [email, setEmail] = useState('');
   const [country, setCountry] = useState('US');
   const [couponCode, setCouponCode] = useState('');
@@ -140,17 +154,21 @@ function CheckoutContent() {
   useEffect(() => {
     const u = getCurrentUser();
     if (u?.email) setEmail(u.email);
+    if (hasCustomAmountParam) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     fetchPackageById(packageId)
       .then((found) => setPkg(found))
       .finally(() => setLoading(false));
-  }, [packageId]);
+  }, [packageId, hasCustomAmountParam]);
 
   if (loading) {
     return <PageLoader label="Preparing secure checkout..." rows={3} />;
   }
 
-  if (!pkg) {
+  if (!hasCustomAmountParam && !pkg) {
     return (
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-8 text-center">
         <h1 className="text-xl font-bold text-white">Package Not Found</h1>
@@ -164,6 +182,12 @@ function CheckoutContent() {
     );
   }
 
+  const parsedCustomAmount = hasCustomAmountParam
+    ? customAmountInput.trim() === ''
+      ? Number.NaN
+      : Number(Number(customAmountInput).toFixed(2))
+    : undefined;
+
   const quote = quoteId
     ? getLocalQuotes().find((q) => q.id === quoteId)
     : undefined;
@@ -172,6 +196,7 @@ function CheckoutContent() {
     billing,
     couponCode,
     quote?.negotiatedAmount,
+    parsedCustomAmount,
   );
   const methods = getSupportedPaymentMethods(
     country,
@@ -184,7 +209,7 @@ function CheckoutContent() {
 
   async function handleCheckout(e: React.FormEvent) {
     e.preventDefault();
-    if (!pkg) return;
+    if (!hasCustomAmountParam && !pkg) return;
     if (!acceptedTerms) {
       setErrorMsg('Please accept the Terms, Privacy & Cancellation policy.');
       return;
@@ -210,8 +235,10 @@ function CheckoutContent() {
     setSubmitting(true);
     try {
       const res = await createOrderAndCheckout({
-        packageId: pkg.id,
-        packageCode: pkg.code,
+        packageId: pkg?.id,
+        packageCode: pkg?.code ?? (hasCustomAmountParam ? 'CUSTOM' : undefined),
+        customAmount: parsedCustomAmount,
+        customLabel: customLabel.trim() || undefined,
         billingType: billing,
         couponCode: couponCode.trim() || undefined,
         quoteId,
@@ -276,7 +303,7 @@ function CheckoutContent() {
           <div className="flex justify-between py-1">
             <span className="text-slate-400">Total Paid</span>
             <span className="font-bold text-emerald-400">
-              ${result.order.finalAmount.toLocaleString()} USD
+              ${formatUsd(result.order.finalAmount)} USD
             </span>
           </div>
         </div>
@@ -359,13 +386,46 @@ function CheckoutContent() {
                 disabled={Boolean(quote)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
               >
-                {pkg.billingTypes.map((b) => (
+                {(pkg?.billingTypes ?? ['ONE_TIME', 'MONTHLY', 'YEARLY']).map((b) => (
                   <option key={b} value={b}>
                     {b}
                   </option>
                 ))}
               </select>
             </div>
+
+            {hasCustomAmountParam && (
+              <>
+                <div>
+                  <label className="mb-1 block text-slate-300">
+                    Parameterized Amount (USD $5.00 – $15,000.00)
+                  </label>
+                  <input
+                    type="number"
+                    min={MIN_PAYMENT_USD}
+                    max={MAX_PAYMENT_USD}
+                    step="0.01"
+                    required
+                    value={customAmountInput}
+                    onChange={(e) => setCustomAmountInput(e.target.value)}
+                    placeholder="49.95"
+                    className="w-full rounded-lg border border-emerald-500/50 bg-slate-950 px-3 py-2 font-semibold text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-300">
+                    Payment Label (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={customLabel}
+                    onChange={(e) => setCustomLabel(e.target.value)}
+                    placeholder="Custom Parameterized Plan"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                  />
+                </div>
+              </>
+            )}
 
             <div>
               <label className="mb-1 block text-slate-300">
@@ -591,7 +651,7 @@ function CheckoutContent() {
           >
             {submitting
               ? 'Creating Order & Verifying...'
-              : `Pay $${calc.finalAmount.toLocaleString()} USD`}
+              : `Pay $${formatUsd(calc.finalAmount)} USD`}
           </button>
         </form>
 
@@ -602,7 +662,11 @@ function CheckoutContent() {
             <div className="flex justify-between">
               <span className="text-slate-400">Package</span>
               <span className="font-semibold text-white">
-                {quote ? `Quote (${quote.companyName})` : pkg.name}
+                {quote
+                  ? `Quote (${quote.companyName})`
+                  : hasCustomAmountParam
+                    ? customLabel.trim() || 'Custom Parameterized Plan'
+                    : pkg?.name}
               </span>
             </div>
             <div className="flex justify-between">
@@ -612,20 +676,20 @@ function CheckoutContent() {
             <div className="flex justify-between">
               <span className="text-slate-400">Base Amount</span>
               <span className="text-slate-200">
-                ${calc.baseAmount.toLocaleString()} USD
+                ${formatUsd(calc.baseAmount)} USD
               </span>
             </div>
             {calc.discountAmount > 0 && (
               <div className="flex justify-between text-emerald-300">
                 <span>Coupon Discount</span>
-                <span>-${calc.discountAmount.toLocaleString()} USD</span>
+                <span>-${formatUsd(calc.discountAmount)} USD</span>
               </div>
             )}
           </div>
           <div className="mt-4 flex justify-between text-sm font-bold text-white">
             <span>Server-Calculated Total</span>
             <span className="text-emerald-400">
-              ${calc.finalAmount.toLocaleString()} USD
+              ${formatUsd(calc.finalAmount)} USD
             </span>
           </div>
           {!calc.ok && calc.error && (
